@@ -1,0 +1,10 @@
+# Obsidian workspace state (machine-local, changes constantly)
+.obsidian/workspace.json
+.obsidian/workspace-mobile.json
+.obsidian/cache
+
+# macOS
+.DS_Store
+
+# Dry-run proposals are transient — they are applied or discarded, never versioned
+.staging/

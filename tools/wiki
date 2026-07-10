@@ -1,0 +1,300 @@
+#!/usr/bin/env python3
+"""wiki — mechanical operations for the Claude Resources vault.
+
+The LLM (Claude Code, following CLAUDE.md) does the interpretation: reading
+sources, writing pages, finding contradictions. This tool does the bookkeeping
+it must not be trusted to skip: the dry-run gate (.staging -> diff -> apply),
+append-only logging, and mechanical lint checks. No LLM calls, stdlib only.
+
+Commands:
+  status               vault overview: counts, staged proposals, recent events
+  diff [slug]          show dry-run diff of staged proposal(s) against the vault
+  apply <slug> --yes   apply a staged proposal (refuses without --yes)
+  discard <slug>       delete a staged proposal without applying it
+  lint [--write]       mechanical health checks; --write saves Reports/lint-<date>.md
+  log [n]              show the last n log events (default 5)
+"""
+
+import difflib
+import re
+import shutil
+import sys
+from datetime import date
+from pathlib import Path
+
+VAULT = Path(__file__).resolve().parent.parent
+STAGING = VAULT / ".staging"
+LOG_ENTRY_FILE = "_log_entry.md"  # special staged file: line(s) to APPEND to log.md
+
+TAG_WHITELIST = {
+    "prompting", "workflow", "feature", "tool-comparison", "agents",
+    "context-management", "claude-code", "model-behavior", "integration", "meta",
+}
+CONTENT_DIRS = ("Pages", "Ingested")
+ALLOWED_TARGET_DIRS = ("Pages", "Ingested", "Reports")
+ALLOWED_TARGET_FILES = ("Index.md", "CLAUDE.md", "README.md")
+REQUIRED_FIELDS = ("type", "title", "tags", "ingested", "status")
+
+
+# ---------------------------------------------------------------- helpers
+
+def die(msg):
+    print(f"error: {msg}", file=sys.stderr)
+    sys.exit(1)
+
+
+def frontmatter(path):
+    """Parse the YAML frontmatter subset this vault uses. Returns dict."""
+    text = path.read_text(encoding="utf-8")
+    m = re.match(r"^---\n(.*?)\n---\n", text, re.DOTALL)
+    if not m:
+        return {}
+    fm, key = {}, None
+    for line in m.group(1).splitlines():
+        if re.match(r"^\s*-\s+", line) and key:
+            fm.setdefault(key, [])
+            if isinstance(fm[key], list):
+                fm[key].append(line.split("-", 1)[1].strip())
+            continue
+        kv = re.match(r"^(\w[\w-]*):\s*(.*)$", line)
+        if kv:
+            key, val = kv.group(1), kv.group(2).strip()
+            if val.startswith("[") and val.endswith("]"):
+                fm[key] = [v.strip() for v in val[1:-1].split(",") if v.strip()]
+            elif val == "":
+                fm[key] = []  # list follows on next lines
+            else:
+                fm[key] = val
+    return fm
+
+
+def wiki_pages():
+    return sorted(p for d in CONTENT_DIRS for p in (VAULT / d).rglob("*.md"))
+
+
+def wikilinks(text):
+    return set(re.findall(r"\[\[([^\]|#]+)", text))
+
+
+def proposals():
+    if not STAGING.is_dir():
+        return []
+    return sorted(p for p in STAGING.iterdir() if p.is_dir())
+
+
+def proposal_files(prop):
+    """Staged files as (staged_path, vault_relative_path), excluding the log entry."""
+    out = []
+    for f in sorted(prop.rglob("*")):
+        if f.is_file() and f.name != LOG_ENTRY_FILE:
+            out.append((f, f.relative_to(prop)))
+    return out
+
+
+def check_target(rel):
+    """Confine staged writes to the vault's known content surface."""
+    if ".." in rel.parts or rel.is_absolute():
+        die(f"staged path escapes the vault: {rel}")
+    top = rel.parts[0]
+    if top in ALLOWED_TARGET_DIRS or str(rel) in ALLOWED_TARGET_FILES:
+        return
+    if str(rel) == "log.md":
+        die(f"log.md is append-only — stage log lines in {LOG_ENTRY_FILE} instead")
+    die(f"staged path targets a file outside the writable surface: {rel}")
+
+
+def render_diff(prop):
+    """Unified diff of one proposal against the vault. Returns (text, n_files)."""
+    chunks, files = [], proposal_files(prop)
+    for staged, rel in files:
+        check_target(rel)
+        target = VAULT / rel
+        old = target.read_text(encoding="utf-8").splitlines(keepends=True) if target.exists() else []
+        new = staged.read_text(encoding="utf-8").splitlines(keepends=True)
+        label = str(rel)
+        header = f"--- {'(new file)' if not old else label}\n+++ {label}\n"
+        body = "".join(difflib.unified_diff(old, new, n=3, lineterm="\n"))
+        body = "\n".join(body.splitlines()[2:])  # drop difflib's own ---/+++ lines
+        chunks.append(header + body + "\n")
+    entry = prop / LOG_ENTRY_FILE
+    if entry.exists():
+        chunks.append("--- log.md (append)\n" +
+                      "".join(f"+{l}\n" for l in entry.read_text(encoding="utf-8").splitlines()))
+    return "\n".join(chunks), len(files)
+
+
+# ---------------------------------------------------------------- commands
+
+def cmd_status(_args):
+    pages = [p for p in wiki_pages() if p.parts[len(VAULT.parts)] == "Pages"]
+    sources = [p for p in wiki_pages() if p.parts[len(VAULT.parts)] == "Ingested"]
+    by_type = {}
+    for p in pages:
+        by_type.setdefault(frontmatter(p).get("type", "untyped"), []).append(p.stem)
+    kinds = ", ".join(f"{k} {len(v)}" for k, v in sorted(by_type.items())) or "empty"
+    reports = sorted((VAULT / "Reports").glob("lint-*.md"))
+
+    print("Claude Resources — vault status")
+    print(f"  wiki pages : {len(pages)} ({kinds})")
+    print(f"  raw sources: {len(sources)}")
+    print(f"  lint report: {reports[-1].name if reports else 'none yet — run: tools/wiki lint'}")
+    print("\n  recent events (log.md):")
+    for line in tail_log(3):
+        print(f"    {line}")
+    props = proposals()
+    if props:
+        print("\n  staged proposals — NOT yet in the vault:")
+        for prop in props:
+            n = len(proposal_files(prop))
+            print(f"    {prop.name}  ({n} file{'s' if n != 1 else ''})")
+        print("\n  next steps:")
+        print(f"    review : tools/wiki diff {props[0].name}")
+        print(f"    accept : tools/wiki apply {props[0].name} --yes")
+        print(f"    reject : tools/wiki discard {props[0].name}")
+    else:
+        print("\n  staged proposals: none — vault matches its applied history.")
+        print("  next steps: ingest a source (see CLAUDE.md), or run: tools/wiki lint")
+
+
+def cmd_diff(args):
+    props = proposals()
+    if args:
+        props = [p for p in props if p.name == args[0]] or die(f"no staged proposal named {args[0]!r}")
+    if not props:
+        print("nothing staged — the vault has no pending proposals.")
+        return
+    for prop in props:
+        text, n = render_diff(prop)
+        print(f"═══ proposal: {prop.name} ({n} file(s) + log entry) — DRY RUN, nothing written ═══\n")
+        print(text)
+        print(f"═══ end {prop.name} — apply: tools/wiki apply {prop.name} --yes ═══")
+
+
+def cmd_apply(args):
+    if not args:
+        die("usage: wiki apply <slug> --yes")
+    slug = args[0]
+    prop = STAGING / slug
+    if not prop.is_dir():
+        die(f"no staged proposal named {slug!r} (see: tools/wiki status)")
+    if "--yes" not in args:
+        print("Refusing to write: apply requires the explicit --yes flag.")
+        print(f"Review first:  tools/wiki diff {slug}")
+        print(f"Then approve:  tools/wiki apply {slug} --yes")
+        sys.exit(2)
+    files = proposal_files(prop)
+    for _, rel in files:
+        check_target(rel)  # validate everything before touching anything
+    for staged, rel in files:
+        target = VAULT / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(staged, target)
+        print(f"  wrote {rel}")
+    entry = prop / LOG_ENTRY_FILE
+    if entry.exists():
+        with (VAULT / "log.md").open("a", encoding="utf-8") as fh:
+            fh.write("\n" + entry.read_text(encoding="utf-8").strip() + "\n")
+        print("  appended log.md")
+    shutil.rmtree(prop)
+    print(f"applied {slug!r}: {len(files)} file(s) written, proposal cleared.")
+
+
+def cmd_discard(args):
+    if not args:
+        die("usage: wiki discard <slug>")
+    prop = STAGING / args[0]
+    if not prop.is_dir():
+        die(f"no staged proposal named {args[0]!r}")
+    shutil.rmtree(prop)
+    print(f"discarded {args[0]!r} — nothing was written to the vault.")
+
+
+def tail_log(n):
+    log = VAULT / "log.md"
+    if not log.exists():
+        return ["(no log.md)"]
+    entries = [l for l in log.read_text(encoding="utf-8").splitlines() if l.startswith("## [")]
+    return entries[-n:] if entries else ["(no events logged yet)"]
+
+
+def cmd_log(args):
+    for line in tail_log(int(args[0]) if args else 5):
+        print(line)
+
+
+def cmd_lint(args):
+    pages = wiki_pages()
+    names = {p.stem for p in pages}
+    index_text = (VAULT / "Index.md").read_text(encoding="utf-8")
+    problems = {
+        "broken wikilinks": [], "orphan pages": [], "missing from Index.md": [],
+        "index links to missing pages": [], "missing provenance (source_url/sources)": [],
+        "tags outside whitelist": [], "missing frontmatter fields": [],
+    }
+    inbound = {n: 0 for n in names}
+    for p in pages:
+        text = p.read_text(encoding="utf-8")
+        fm = frontmatter(p)
+        rel = p.relative_to(VAULT)
+        for link in wikilinks(text):
+            if link in names:
+                if link != p.stem:
+                    inbound[link] += 1
+            else:
+                problems["broken wikilinks"].append(f"{rel}: [[{link}]]")
+        if p.stem not in wikilinks(index_text):
+            problems["missing from Index.md"].append(str(rel))
+        if not fm.get("source_url") and not fm.get("sources"):
+            problems["missing provenance (source_url/sources)"].append(str(rel))
+        for t in fm.get("tags", []):
+            if t.lstrip("#") not in TAG_WHITELIST:
+                problems["tags outside whitelist"].append(f"{rel}: #{t.lstrip('#')}")
+        missing = [f for f in REQUIRED_FIELDS if f not in fm]
+        if missing:
+            problems["missing frontmatter fields"].append(f"{rel}: {', '.join(missing)}")
+    for link in wikilinks(index_text):
+        if link not in names:
+            problems["index links to missing pages"].append(f"Index.md: [[{link}]]")
+    for name, count in inbound.items():
+        if count == 0 and name in {p.stem for p in pages if p.parts[len(VAULT.parts)] == "Pages"}:
+            problems["orphan pages"].append(f"{name} (no inbound links from other pages)")
+
+    today = date.today().isoformat()
+    total = sum(len(v) for v in problems.values())
+    lines = [f"# Lint Report — {today}", "",
+             f"Mechanical pass over {len(pages)} pages/sources: "
+             f"{total} finding(s)." if total else
+             f"Mechanical pass over {len(pages)} pages/sources: clean.", "",
+             "## Mechanical checks (tools/wiki lint)", ""]
+    for check, found in problems.items():
+        lines.append(f"- **{check}**: " + ("none" if not found else ""))
+        lines.extend(f"  - {f}" for f in found)
+    lines += ["", "## Semantic review (Claude)", "",
+              "_Not yet run. In a Claude Code session, follow the lint workflow in",
+              "CLAUDE.md: read every page, then record here — contradictions between",
+              "pages, claims superseded by newer sources, and pages that should merge",
+              "or split. Fixes go through the normal staging flow, never applied here._"]
+    report = "\n".join(lines) + "\n"
+    print(report)
+    if "--write" in args:
+        out = VAULT / "Reports" / f"lint-{today}.md"
+        out.write_text(report, encoding="utf-8")
+        with (VAULT / "log.md").open("a", encoding="utf-8") as fh:
+            fh.write(f"\n## [{today}] lint | mechanical pass: {total} finding(s)\n")
+        print(f"(written to {out.relative_to(VAULT)}; logged)")
+    else:
+        print("(dry output only — save with: tools/wiki lint --write)")
+    sys.exit(1 if total else 0)
+
+
+def main():
+    cmds = {"status": cmd_status, "diff": cmd_diff, "apply": cmd_apply,
+            "discard": cmd_discard, "lint": cmd_lint, "log": cmd_log}
+    if len(sys.argv) < 2 or sys.argv[1] not in cmds:
+        print(__doc__.strip())
+        sys.exit(0 if len(sys.argv) < 2 else 1)
+    cmds[sys.argv[1]](sys.argv[2:])
+
+
+if __name__ == "__main__":
+    main()

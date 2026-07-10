@@ -1,0 +1,7 @@
+{
+  "attachmentFolderPath": "Ingested/assets",
+  "alwaysUpdateLinks": true,
+  "useMarkdownLinks": false,
+  "newLinkFormat": "shortest",
+  "showUnsupportedFiles": true
+}
