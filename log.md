@@ -29,3 +29,5 @@ starting `## [YYYY-MM-DD] <op> | <title>` so it stays greppable:
 ## [2026-07-12] ingest | DISPOSABLE verification test — post-council end-to-end pipeline check (Pipeline Verification Note + Disposable Verification Tip); to be reverted immediately after apply is confirmed
 
 ## [2026-07-12] verify | reverted the DISPOSABLE pipeline-verification ingest — apply confirmed working end to end (stage, diff, apply, per-apply commit, log append); test page/source/index lines removed, log retained append-only
+
+## [2026-07-12] lint | mechanical pass: 0 finding(s)
