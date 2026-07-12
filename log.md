@@ -25,3 +25,5 @@ starting `## [YYYY-MM-DD] <op> | <title>` so it stays greppable:
 ## [2026-07-11] review | llm-council round 2: schema soundness still FAIL (stored Fed: lines deadlocked immutability vs cross-linking rule 2); resolution: derived source->page links, rule 2 restated, Ingested amendments reverted, diff made non-fatal, log spoofing closed
 ## [2026-07-12] review | llm-council round 3 (final): all six metrics PASS after closing the round-3 catches (note \r smuggling, binary diff crash, stageable lint/discard ops, bundle install-path coherence); council loop closed 3/3 rounds
 
+
+## [2026-07-12] ingest | DISPOSABLE verification test — post-council end-to-end pipeline check (Pipeline Verification Note + Disposable Verification Tip); to be reverted immediately after apply is confirmed
