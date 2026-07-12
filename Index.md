@@ -6,7 +6,7 @@ points at. Updated on every ingest — a page not listed here does not exist.
 
 ## Concepts
 
-- [[LLM Wiki Pattern]] — Karpathy's pattern: LLM maintains a persistent, compounding wiki instead of RAG re-retrieval · #workflow #context-management · 1 source · 2026-07-09
+- [[LLM Wiki Pattern]] — Karpathy's pattern: LLM maintains a persistent, compounding wiki instead of RAG re-retrieval · #workflow #context-management · 3 sources · updated 2026-07-11
 - [[Context Management in Claude Code]] — the context window as scarcest resource; pollution, lean CLAUDE.md, /clear discipline · #context-management #claude-code · 1 source · 2026-07-09
 - [[Agents vs Workflows]] — Anthropic's autonomy ladder: predefined workflows vs self-directing agents; pick the least autonomous design that works · #agents #tool-comparison · 1 source · 2026-07-09
 
@@ -20,7 +20,7 @@ points at. Updated on every ingest — a page not listed here does not exist.
 
 ## Comparisons
 
-*(none yet)*
+- [[Agent vs Workflow for Client Automation]] — default to workflows for client jobs, escalate autonomy only when the task can't be pre-decomposed · #agents #tool-comparison · 2 sources · filed 2026-07-11 from the 2026-07-09 query
 
 ## Sources
 

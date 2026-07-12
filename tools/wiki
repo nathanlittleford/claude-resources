@@ -7,17 +7,20 @@ it must not be trusted to skip: the dry-run gate (.staging -> diff -> apply),
 append-only logging, and mechanical lint checks. No LLM calls, stdlib only.
 
 Commands:
-  status               vault overview: counts, staged proposals, recent events
-  diff [slug]          show dry-run diff of staged proposal(s) against the vault
-  apply <slug> --yes   apply a staged proposal (refuses without --yes)
-  discard <slug>       delete a staged proposal without applying it
-  lint [--write]       mechanical health checks; --write saves Reports/lint-<date>.md
-  log [n]              show the last n log events (default 5)
+  status                    vault overview: counts, staged proposals, recent events
+  diff [slug]               show dry-run diff of staged proposal(s) against the vault
+  apply <slug> --yes        apply a staged proposal (refuses without --yes;
+                            a proposal touching CLAUDE.md also needs --schema)
+  discard <slug> --yes      delete a staged proposal without applying it (logged)
+  lint [--write]            mechanical health checks; --write saves Reports/lint-<date>.md
+  log [n]                   show the last n log events (default 5)
+  note <op> "<text>"        append one event line to log.md (e.g. note query "...")
 """
 
 import difflib
 import re
 import shutil
+import subprocess
 import sys
 from datetime import date
 from pathlib import Path
@@ -25,15 +28,21 @@ from pathlib import Path
 VAULT = Path(__file__).resolve().parent.parent
 STAGING = VAULT / ".staging"
 LOG_ENTRY_FILE = "_log_entry.md"  # special staged file: line(s) to APPEND to log.md
+LOG_LINE_RE = re.compile(r"^## \[(\d{4}-\d{2}-\d{2})\] ([\w-]+) \| .+$")
+NOTE_RESERVED_OPS = {"ingest", "apply", "discard", "lint"}  # only the tool itself logs these
 
+# Canonical tag whitelist. CLAUDE.md's "## Tag whitelist" section mirrors this
+# for human readers; lint flags any drift between the two.
 TAG_WHITELIST = {
     "prompting", "workflow", "feature", "tool-comparison", "agents",
     "context-management", "claude-code", "model-behavior", "integration", "meta",
 }
 CONTENT_DIRS = ("Pages", "Ingested")
-ALLOWED_TARGET_DIRS = ("Pages", "Ingested", "Reports")
+# Reports/ is deliberately NOT part of the staged writable surface: only
+# `lint --write` and review artifacts write there, directly.
+ALLOWED_TARGET_DIRS = ("Pages", "Ingested")
 ALLOWED_TARGET_FILES = ("Index.md", "CLAUDE.md", "README.md")
-REQUIRED_FIELDS = ("type", "title", "tags", "ingested", "status")
+REQUIRED_FIELDS = ("type", "title", "tags", "ingested", "updated", "status")
 
 
 # ---------------------------------------------------------------- helpers
@@ -46,7 +55,7 @@ def die(msg):
 def frontmatter(path):
     """Parse the YAML frontmatter subset this vault uses. Returns dict."""
     text = path.read_text(encoding="utf-8")
-    m = re.match(r"^---\n(.*?)\n---\n", text, re.DOTALL)
+    m = re.match(r"^---\n(.*?)\n---\s*(?:\n|$)", text, re.DOTALL)
     if not m:
         return {}
     fm, key = {}, None
@@ -72,6 +81,10 @@ def wiki_pages():
     return sorted(p for d in CONTENT_DIRS for p in (VAULT / d).rglob("*.md"))
 
 
+def top_dir(path):
+    return path.parts[len(VAULT.parts)]
+
+
 def wikilinks(text):
     return set(re.findall(r"\[\[([^\]|#]+)", text))
 
@@ -86,33 +99,116 @@ def proposal_files(prop):
     """Staged files as (staged_path, vault_relative_path), excluding the log entry."""
     out = []
     for f in sorted(prop.rglob("*")):
-        if f.is_file() and f.name != LOG_ENTRY_FILE:
+        if f.is_file() and not (f.name == LOG_ENTRY_FILE and f.parent == prop):
             out.append((f, f.relative_to(prop)))
     return out
 
 
-def check_target(rel):
-    """Confine staged writes to the vault's known content surface."""
+def validate_target(rel, staged=None):
+    """Return an error message if rel is outside the writable surface, else None."""
     if ".." in rel.parts or rel.is_absolute():
-        die(f"staged path escapes the vault: {rel}")
-    top = rel.parts[0]
-    if top in ALLOWED_TARGET_DIRS or str(rel) in ALLOWED_TARGET_FILES:
-        return
+        return f"staged path escapes the vault: {rel}"
+    if rel.name == LOG_ENTRY_FILE:
+        return f"{LOG_ENTRY_FILE} is reserved for the proposal root: {rel}"
     if str(rel) == "log.md":
-        die(f"log.md is append-only — stage log lines in {LOG_ENTRY_FILE} instead")
-    die(f"staged path targets a file outside the writable surface: {rel}")
+        return f"log.md is append-only — stage log lines in {LOG_ENTRY_FILE} instead"
+    top = rel.parts[0]
+    if top not in ALLOWED_TARGET_DIRS and str(rel) not in ALLOWED_TARGET_FILES:
+        return f"staged path targets a file outside the writable surface: {rel}"
+    if top == "Ingested" and (VAULT / rel).exists():
+        # byte-identical restage passes, so an interrupted apply can be re-run
+        if staged is None or staged.read_bytes() != (VAULT / rel).read_bytes():
+            return f"Ingested/ snapshots are immutable — refusing to overwrite {rel}"
+    return None
+
+
+def check_target(rel, staged=None):
+    """Confine staged writes to the vault's known content surface."""
+    msg = validate_target(rel, staged)
+    if msg:
+        die(msg)
+
+
+def read_log_entry(prop):
+    """The proposal's mandatory, format-checked log line(s). Dies if absent/bad."""
+    entry = prop / LOG_ENTRY_FILE
+    if not entry.exists():
+        die(f"proposal {prop.name!r} has no {LOG_ENTRY_FILE} — every apply must log one event")
+    text = entry.read_text(encoding="utf-8").strip()
+    if not text:
+        die(f"{LOG_ENTRY_FILE} is empty — every apply must log one event")
+    today = date.today().isoformat()
+    for line in text.splitlines():
+        if not line.strip():
+            continue
+        m = LOG_LINE_RE.match(line)
+        if not m:
+            die(f"{LOG_ENTRY_FILE} line does not match '## [YYYY-MM-DD] <op> | <title>': {line!r}")
+        if m.group(1) != today:
+            die(f"{LOG_ENTRY_FILE} entry is dated {m.group(1)} but today is {today} — "
+                "apply logs the event as it happens; update the date")
+        if m.group(2) in ("lint", "discard"):
+            die(f"op {m.group(2)!r} is written by the tool itself — not stageable via {LOG_ENTRY_FILE}")
+    return text
+
+
+def append_log(text):
+    with (VAULT / "log.md").open("a", encoding="utf-8") as fh:
+        fh.write("\n" + text.strip() + "\n")
+
+
+def git(*args):
+    if not (VAULT / ".git").exists():
+        return None
+    try:
+        return subprocess.run(["git", "-C", str(VAULT), *args],
+                              capture_output=True, text=True)
+    except OSError:
+        return None
+
+
+def warn_dirty(rels):
+    r = git("status", "--porcelain", "--", *[str(x) for x in rels]) if rels else None
+    if r and r.returncode == 0 and r.stdout.strip():
+        print("  warning: target files have uncommitted changes (apply layers on top):")
+        for line in r.stdout.strip().splitlines():
+            print(f"    {line}")
+
+
+def git_commit(rels, msg):
+    """Best-effort per-apply commit so every apply is revertible."""
+    paths = [str(x) for x in rels] + ["log.md"]
+    r = git("add", "--", *paths)
+    if r is None:
+        return  # not a git repo / git unavailable — nothing to do
+    if r.returncode != 0:
+        print("  warning: git add failed — apply not committed")
+        return
+    r = git("commit", "-m", msg, "--", *paths)
+    if r is not None and r.returncode == 0:
+        print(f"  committed: {msg}")
+    else:
+        print("  warning: git commit failed — vault written but not committed")
 
 
 def render_diff(prop):
     """Unified diff of one proposal against the vault. Returns (text, n_files)."""
     chunks, files = [], proposal_files(prop)
     for staged, rel in files:
-        check_target(rel)
+        msg = validate_target(rel, staged)
+        if msg:
+            chunks.append(f"!! apply will refuse this file: {msg}\n")
+            if ".." in rel.parts or rel.is_absolute():
+                continue  # never read outside the vault, even to render a diff
         target = VAULT / rel
-        old = target.read_text(encoding="utf-8").splitlines(keepends=True) if target.exists() else []
-        new = staged.read_text(encoding="utf-8").splitlines(keepends=True)
+        try:
+            old = target.read_text(encoding="utf-8").splitlines(keepends=True) if target.exists() else []
+            new = staged.read_text(encoding="utf-8").splitlines(keepends=True)
+        except UnicodeDecodeError:
+            chunks.append(f"--- {rel}\n+++ {rel}\n(binary file — no text diff)\n")
+            continue
         label = str(rel)
-        header = f"--- {'(new file)' if not old else label}\n+++ {label}\n"
+        header = f"--- {label if target.exists() else '(new file)'}\n+++ {label}\n"
         body = "".join(difflib.unified_diff(old, new, n=3, lineterm="\n"))
         body = "\n".join(body.splitlines()[2:])  # drop difflib's own ---/+++ lines
         chunks.append(header + body + "\n")
@@ -126,13 +222,13 @@ def render_diff(prop):
 # ---------------------------------------------------------------- commands
 
 def cmd_status(_args):
-    pages = [p for p in wiki_pages() if p.parts[len(VAULT.parts)] == "Pages"]
-    sources = [p for p in wiki_pages() if p.parts[len(VAULT.parts)] == "Ingested"]
+    pages = [p for p in wiki_pages() if top_dir(p) == "Pages"]
+    sources = [p for p in wiki_pages() if top_dir(p) == "Ingested"]
     by_type = {}
     for p in pages:
         by_type.setdefault(frontmatter(p).get("type", "untyped"), []).append(p.stem)
     kinds = ", ".join(f"{k} {len(v)}" for k, v in sorted(by_type.items())) or "empty"
-    reports = sorted((VAULT / "Reports").glob("lint-*.md"))
+    reports = sorted((VAULT / "Reports").glob("lint-*.md")) if (VAULT / "Reports").is_dir() else []
 
     print("Claude Resources — vault status")
     print(f"  wiki pages : {len(pages)} ({kinds})")
@@ -145,14 +241,19 @@ def cmd_status(_args):
     if props:
         print("\n  staged proposals — NOT yet in the vault:")
         for prop in props:
-            n = len(proposal_files(prop))
-            print(f"    {prop.name}  ({n} file{'s' if n != 1 else ''})")
+            files = proposal_files(prop)
+            issues = [m for m in (validate_target(rel, staged) for staged, rel in files) if m]
+            if not (prop / LOG_ENTRY_FILE).exists():
+                issues.append(f"missing {LOG_ENTRY_FILE}")
+            n = len(files)
+            flag = "" if not issues else "  !! " + "; ".join(issues)
+            print(f"    {prop.name}  ({n} file{'s' if n != 1 else ''}){flag}")
         print("\n  next steps:")
         print(f"    review : tools/wiki diff {props[0].name}")
         print(f"    accept : tools/wiki apply {props[0].name} --yes")
-        print(f"    reject : tools/wiki discard {props[0].name}")
+        print(f"    reject : tools/wiki discard {props[0].name} --yes")
     else:
-        print("\n  staged proposals: none — vault matches its applied history.")
+        print("\n  staged proposals: none.")
         print("  next steps: ingest a source (see CLAUDE.md), or run: tools/wiki lint")
 
 
@@ -172,7 +273,7 @@ def cmd_diff(args):
 
 def cmd_apply(args):
     if not args:
-        die("usage: wiki apply <slug> --yes")
+        die("usage: wiki apply <slug> --yes [--schema]")
     slug = args[0]
     prop = STAGING / slug
     if not prop.is_dir():
@@ -182,31 +283,42 @@ def cmd_apply(args):
         print(f"Review first:  tools/wiki diff {slug}")
         print(f"Then approve:  tools/wiki apply {slug} --yes")
         sys.exit(2)
+    entry_text = read_log_entry(prop)  # mandatory: no apply without a log event
     files = proposal_files(prop)
-    for _, rel in files:
-        check_target(rel)  # validate everything before touching anything
+    rels = [rel for _, rel in files]
+    for staged, rel in files:
+        check_target(rel, staged)  # validate everything before touching anything
+    if any(str(rel) == "CLAUDE.md" for rel in rels) and "--schema" not in args:
+        die("this proposal edits CLAUDE.md — the schema that governs the gate itself.\n"
+            f"       Confirm deliberately:  tools/wiki apply {slug} --yes --schema")
+    warn_dirty(rels)
     for staged, rel in files:
         target = VAULT / rel
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(staged, target)
         print(f"  wrote {rel}")
-    entry = prop / LOG_ENTRY_FILE
-    if entry.exists():
-        with (VAULT / "log.md").open("a", encoding="utf-8") as fh:
-            fh.write("\n" + entry.read_text(encoding="utf-8").strip() + "\n")
-        print("  appended log.md")
+    append_log(entry_text)
+    print("  appended log.md")
     shutil.rmtree(prop)
+    git_commit(rels, f"wiki apply {slug}")
     print(f"applied {slug!r}: {len(files)} file(s) written, proposal cleared.")
 
 
 def cmd_discard(args):
     if not args:
-        die("usage: wiki discard <slug>")
-    prop = STAGING / args[0]
+        die("usage: wiki discard <slug> --yes")
+    slug = args[0]
+    prop = STAGING / slug
     if not prop.is_dir():
-        die(f"no staged proposal named {args[0]!r}")
+        die(f"no staged proposal named {slug!r}")
+    if "--yes" not in args:
+        print("Refusing to delete: discard is irreversible and requires the --yes flag.")
+        print(f"Review first:  tools/wiki diff {slug}")
+        print(f"Then discard:  tools/wiki discard {slug} --yes")
+        sys.exit(2)
     shutil.rmtree(prop)
-    print(f"discarded {args[0]!r} — nothing was written to the vault.")
+    append_log(f"## [{date.today().isoformat()}] discard | proposal {slug!r} discarded unapplied")
+    print(f"discarded {slug!r} — nothing was written to the vault (logged).")
 
 
 def tail_log(n):
@@ -222,42 +334,96 @@ def cmd_log(args):
         print(line)
 
 
+def cmd_note(args):
+    if len(args) < 2:
+        die('usage: wiki note <op> "<text>"   e.g. wiki note query "what did X say?"')
+    op, text = args[0], " ".join(args[1:]).strip()
+    if not re.fullmatch(r"[\w-]+", op):
+        die(f"op must be a single word (query/review/...), got {op!r}")
+    if op in NOTE_RESERVED_OPS:
+        die(f"op {op!r} is reserved — only the tool itself logs {sorted(NOTE_RESERVED_OPS)} events")
+    if len(" ".join(args[1:]).splitlines()) > 1:
+        die("note text must be a single line")
+    line = f"## [{date.today().isoformat()}] {op} | {text}"
+    if not LOG_LINE_RE.match(line):
+        die("note text is empty")
+    append_log(line)
+    print(f"logged: {line}")
+
+
 def cmd_lint(args):
+    index_path = VAULT / "Index.md"
+    if not index_path.exists():
+        die("Index.md not found — the vault index is required for lint")
     pages = wiki_pages()
-    names = {p.stem for p in pages}
-    index_text = (VAULT / "Index.md").read_text(encoding="utf-8")
+    page_stems = {p.stem for p in pages if top_dir(p) == "Pages"}
+    source_stems = {p.stem for p in pages if top_dir(p) == "Ingested"}
+    names = page_stems | source_stems
+    index_text = index_path.read_text(encoding="utf-8")
     problems = {
         "broken wikilinks": [], "orphan pages": [], "missing from Index.md": [],
         "index links to missing pages": [], "missing provenance (source_url/sources)": [],
-        "tags outside whitelist": [], "missing frontmatter fields": [],
+        "tags outside whitelist": [], "tag count outside 1-3": [],
+        "missing frontmatter fields": [],
+        "no outbound wikilinks (cross-linking rule 1)": [],
+        "unused sources (no page cites them, cross-linking rule 2)": [],
+        "duplicate stems across Pages/ and Ingested/": sorted(page_stems & source_stems),
+        "tag whitelist drift (CLAUDE.md vs tools/wiki)": [],
     }
-    inbound = {n: 0 for n in names}
+    links_of = {}
+    inbound_from_pages = {n: 0 for n in names}
     for p in pages:
         text = p.read_text(encoding="utf-8")
         fm = frontmatter(p)
         rel = p.relative_to(VAULT)
-        for link in wikilinks(text):
+        is_page = top_dir(p) == "Pages"
+        links = wikilinks(text)
+        links_of[p.stem] = links
+        for link in links:
             if link in names:
-                if link != p.stem:
-                    inbound[link] += 1
+                if link != p.stem and is_page:
+                    inbound_from_pages[link] += 1
             else:
                 problems["broken wikilinks"].append(f"{rel}: [[{link}]]")
+        if is_page and not (links & (names - {p.stem})):
+            problems["no outbound wikilinks (cross-linking rule 1)"].append(str(rel))
         if p.stem not in wikilinks(index_text):
             problems["missing from Index.md"].append(str(rel))
         if not fm.get("source_url") and not fm.get("sources"):
             problems["missing provenance (source_url/sources)"].append(str(rel))
-        for t in fm.get("tags", []):
+        tags = fm.get("tags", [])
+        for t in tags:
             if t.lstrip("#") not in TAG_WHITELIST:
                 problems["tags outside whitelist"].append(f"{rel}: #{t.lstrip('#')}")
+        if not 1 <= len(tags) <= 3:
+            problems["tag count outside 1-3"].append(f"{rel}: {len(tags)} tag(s)")
         missing = [f for f in REQUIRED_FIELDS if f not in fm]
         if missing:
             problems["missing frontmatter fields"].append(f"{rel}: {', '.join(missing)}")
     for link in wikilinks(index_text):
         if link not in names:
             problems["index links to missing pages"].append(f"Index.md: [[{link}]]")
-    for name, count in inbound.items():
-        if count == 0 and name in {p.stem for p in pages if p.parts[len(VAULT.parts)] == "Pages"}:
-            problems["orphan pages"].append(f"{name} (no inbound links from other pages)")
+    # rule 2: pages store the page->source direction (## Sources); the reverse
+    # direction is derived here (and by Obsidian's backlinks pane), so sources
+    # never need editing after ingest. A source no page cites is dead weight.
+    cited_sources = set()
+    for pg in page_stems:
+        cited_sources |= links_of.get(pg, set()) & source_stems
+    for s in sorted(source_stems - cited_sources):
+        problems["unused sources (no page cites them, cross-linking rule 2)"].append(s)
+    for name in sorted(page_stems):
+        if inbound_from_pages[name] == 0:
+            problems["orphan pages"].append(f"{name} (no inbound links from other wiki pages)")
+    claude_md = VAULT / "CLAUDE.md"
+    if claude_md.exists():
+        m = re.search(r"## Tag whitelist\n(.*?)(?:\n## |\Z)",
+                      claude_md.read_text(encoding="utf-8"), re.DOTALL)
+        doc_tags = set(re.findall(r"#([\w-]+)", m.group(1))) if m else set()
+        drift = problems["tag whitelist drift (CLAUDE.md vs tools/wiki)"]
+        for t in sorted(doc_tags - TAG_WHITELIST):
+            drift.append(f"in CLAUDE.md only: #{t}")
+        for t in sorted(TAG_WHITELIST - doc_tags):
+            drift.append(f"in tools/wiki only: #{t}")
 
     today = date.today().isoformat()
     total = sum(len(v) for v in problems.values())
@@ -278,9 +444,9 @@ def cmd_lint(args):
     print(report)
     if "--write" in args:
         out = VAULT / "Reports" / f"lint-{today}.md"
+        out.parent.mkdir(exist_ok=True)
         out.write_text(report, encoding="utf-8")
-        with (VAULT / "log.md").open("a", encoding="utf-8") as fh:
-            fh.write(f"\n## [{today}] lint | mechanical pass: {total} finding(s)\n")
+        append_log(f"## [{today}] lint | mechanical pass: {total} finding(s)")
         print(f"(written to {out.relative_to(VAULT)}; logged)")
     else:
         print("(dry output only — save with: tools/wiki lint --write)")
@@ -289,7 +455,8 @@ def cmd_lint(args):
 
 def main():
     cmds = {"status": cmd_status, "diff": cmd_diff, "apply": cmd_apply,
-            "discard": cmd_discard, "lint": cmd_lint, "log": cmd_log}
+            "discard": cmd_discard, "lint": cmd_lint, "log": cmd_log,
+            "note": cmd_note}
     if len(sys.argv) < 2 or sys.argv[1] not in cmds:
         print(__doc__.strip())
         sys.exit(0 if len(sys.argv) < 2 else 1)

@@ -14,11 +14,16 @@ session opened here — not `AI Brain (freaky)` (school subjects), not
 ## The three layers
 
 1. **Raw sources** — `Ingested/`. Immutable snapshots of source material (transcripts,
-   articles, summaries). Written once at ingest, never edited afterwards.
+   articles, summaries). Written once at ingest, never edited afterwards —
+   `tools/wiki apply` refuses any proposal that would overwrite an existing
+   `Ingested/` file (a byte-identical restage passes, so an interrupted apply
+   can be re-run). Nothing in the workflow ever requires editing a source:
+   source→page links are derived, never stored (see cross-linking rule 2).
 2. **The wiki** — `Pages/`. LLM-generated, LLM-maintained markdown pages. Created and
    updated only through the ingest workflow's apply step, or an approved lint fix.
 3. **The schema** — this file. Co-evolves with the vault; propose changes to it the
-   same way as any other write (dry-run first).
+   same way as any other write (dry-run first). Because it governs the gate itself,
+   applying a proposal that touches CLAUDE.md requires `--yes --schema`.
 
 ## Folder layout
 
@@ -31,10 +36,34 @@ Claude Resources/
 ├── Ingested/        # immutable raw source snapshots
 │   └── assets/      # downloaded images (Obsidian attachment folder)
 ├── Pages/           # the wiki itself
-├── Reports/         # lint reports (read-only output, never auto-applied)
-├── tools/wiki       # CLI: status / diff / apply / discard / lint / log
+├── Reports/         # lint & review reports — written directly by lint/review,
+│                    #   never via apply (not part of the staged surface)
+├── tools/wiki       # CLI: status / diff / apply / discard / lint / log / note
 └── .staging/        # dry-run proposals live here until applied or discarded
 ```
+
+## Write discipline
+
+The staging gate is mechanical only for writes that go through `tools/wiki`;
+for everything else it is a discipline this schema imposes on the session.
+Concretely:
+
+- `Pages/`, `Ingested/`, `Index.md`, `README.md`, and this file change **only**
+  via `.staging/` proposal → `diff` → `apply --yes`. Never write them directly.
+- `log.md` is append-only and gains lines **only** through `tools/wiki`, via
+  its four writers: `apply` (the proposal's `_log_entry.md`, dated today and
+  format-checked), `lint --write`, `discard`, and `note <op> "<text>"` for
+  events with no file changes (queries, reviews — `note` refuses the ops the
+  tool logs itself: ingest/apply/discard/lint).
+- `Reports/` is the one direct-write surface: `lint --write` and review/council
+  reports land there without staging. Nothing in `Reports/` is ever load-bearing
+  for the wiki itself.
+- Everything else in the vault (`tools/`, `.obsidian/`, `.staging/` internals)
+  is off-limits to wiki operations; the human owns it. Changes to `tools/wiki`
+  itself — including any bundle that carries them alongside wiki-surface files
+  and log lines — land through ordinary git review, not `wiki apply`: the gate
+  cannot be asked to approve changes to the gate. In that git-reviewed path,
+  log lines keep the dates the events actually happened.
 
 ## Frontmatter schema
 
@@ -56,7 +85,8 @@ status: current | superseded         # lint flips to superseded, never deletes
 
 - `Ingested/` files use `type: source`. `Pages/` files use the other types.
 - A `Pages/` page synthesized from several sources lists every contributing source
-  URL in a `sources:` list instead of a single `source_url`.
+  URL in a `sources:` list instead of a single `source_url` (drop `source_url`,
+  `source_type`, and `source_date` when converting — they describe a single source).
 - `status: superseded` pages stay in place with a `> [!warning] Superseded by [[…]]`
   callout at the top, so old claims remain visible but clearly retired.
 
@@ -67,16 +97,26 @@ Use only these tags (propose additions via a schema change, don't invent silentl
 `#prompting` · `#workflow` · `#feature` · `#tool-comparison` · `#agents` ·
 `#context-management` · `#claude-code` · `#model-behavior` · `#integration` · `#meta`
 
+The canonical copy lives in `tools/wiki` (`TAG_WHITELIST`); this section mirrors
+it for human readers, and `lint` flags any drift between the two. A schema change
+that touches the whitelist must update both in the same proposal.
+
 ## Cross-linking rules
 
 The wiki must stay a web, not a pile:
 
 1. Every page carries at least one outbound `[[wikilink]]` to another page.
-2. Every `Ingested/` source links to each wiki page it fed; each of those pages links
-   back to the source in a `## Sources` section.
+2. Every page that draws on a source cites it in a `## Sources` section
+   (wikilink to the snapshot). Only this page→source direction is **stored**;
+   the reverse (which pages a source fed) is **derived** — Obsidian's
+   backlinks pane shows it and lint flags any source no page cites — so
+   sources never need editing after ingest. (Older snapshots carry a `Fed:`
+   line from before this rule; it is historical prose, not maintained.)
 3. Every page is listed in `Index.md` — a page not in the index does not exist.
 4. When an ingest touches a topic an existing page covers, **update that page** and
    link it; don't create a near-duplicate.
+
+Rules 1–3 are checked mechanically by `tools/wiki lint`.
 
 ## Operations
 
@@ -87,11 +127,16 @@ Input: a pasted transcript, a pasted article/summary, or a path to a plain-text 
 1. Read the source. Interpret it: thesis, key claims, actionable takeaways.
 2. Read `Index.md` to find existing pages the new material relates to.
 3. Write a **proposal** under `.staging/<slug>/` mirroring vault paths: the new
-   `Ingested/` snapshot, new or updated `Pages/`, the updated `Index.md`, and the
-   new `log.md` line. Never write to the vault directly.
-4. Run `tools/wiki diff` and show the user the full dry-run diff.
-5. Only on the user's explicit go-ahead, run `tools/wiki apply`. `discard` throws
-   the proposal away. **There is no auto-apply path.**
+   `Ingested/` snapshot, new or updated `Pages/`, the updated `Index.md`, and a
+   `_log_entry.md` file at the proposal root containing the log line(s) to append
+   (format `## [YYYY-MM-DD] <op> | <title>` — never a full `log.md`; apply
+   refuses that, and refuses to run at all without `_log_entry.md`). Never write
+   to the vault directly.
+4. Run `tools/wiki diff <slug>` and show the user the full dry-run diff.
+5. Only on the user's explicit go-ahead, run `tools/wiki apply <slug> --yes`
+   (the tool refuses without the literal `--yes`; add `--schema` as well if the
+   proposal touches CLAUDE.md). `tools/wiki discard <slug> --yes` throws the
+   proposal away. **There is no auto-apply path inside the tool.**
 
 **Scope note:** if the user gives a bare video/reel link, do NOT build or run any
 video/audio extraction here — that lives in the separate `digital-brain` project
@@ -104,14 +149,16 @@ transcript or text instead.
 1. Read `Index.md` first — always. It tells you where to drill in.
 2. Read only the pages the index points at for this question.
 3. Answer, citing every page used: `(from [[Page A]], [[Page B]])`.
-4. If the answer is a synthesis worth keeping (a comparison, an analysis), offer to
+4. Log the query: `tools/wiki note query "<the question>"`.
+5. If the answer is a synthesis worth keeping (a comparison, an analysis), offer to
    file it back into the wiki as a new page — through the ingest staging flow, never
-   directly.
+   directly. Don't skip this offer: filed answers are how explorations compound.
 
 ### lint
 
 1. Run `tools/wiki lint` for the mechanical checks (broken links, orphan pages,
-   missing provenance, off-whitelist tags, index/page mismatches).
+   missing provenance, off-whitelist or mis-counted tags, index/page mismatches,
+   missing frontmatter, cross-linking rules 1–2, whitelist drift, stem collisions).
 2. Read the whole wiki and add semantic findings to the report: contradictions
    between pages, claims a newer source supersedes, pages that should merge or split,
    concepts mentioned often enough to deserve their own page.
@@ -129,6 +176,8 @@ Append-only. One entry per event, one consistent prefix so plain unix tools work
 ```
 
 `grep "^## \[" log.md | tail -5` → the last five events. Never rewrite old entries.
+Entries come from `apply` (via `_log_entry.md`), `lint --write`, `discard`, and
+`tools/wiki note` — never from editing the file by hand.
 
 ## Scale posture
 

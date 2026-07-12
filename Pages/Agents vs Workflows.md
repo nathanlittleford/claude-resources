@@ -6,7 +6,7 @@ source_url: https://www.anthropic.com/engineering/building-effective-agents
 source_type: article
 source_date: 2024-12-19
 ingested: 2026-07-09
-updated: 2026-07-09
+updated: 2026-07-11
 status: current
 ---
 
@@ -36,6 +36,8 @@ its own process. Choose the least autonomous design that solves the task.
 
 ## Related
 
+- [[Agent vs Workflow for Client Automation]] — this distinction applied to
+  the concrete Luma Works client-work decision (filed from a query).
 - [[LLM Wiki Pattern]] — this vault is deliberately a *workflow*, not an
   agent: the LLM proposes, mechanical tooling gates the writes, the human
   approves. Least-autonomy design applied to knowledge management.

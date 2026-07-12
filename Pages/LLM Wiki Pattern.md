@@ -2,11 +2,12 @@
 type: concept
 title: The LLM Wiki pattern (Karpathy)
 tags: [workflow, context-management, meta]
-source_url: https://gist.github.com/karpathy/442a6bf555914893e9891c11519de94f
-source_type: gist
-source_date: 2026-04-04
+sources:
+  - https://gist.github.com/karpathy/442a6bf555914893e9891c11519de94f
+  - https://code.claude.com/docs/en/best-practices
+  - https://www.anthropic.com/engineering/building-effective-agents
 ingested: 2026-07-09
-updated: 2026-07-09
+updated: 2026-07-11
 status: current
 ---
 
@@ -63,3 +64,8 @@ ingest and kept current, so it compounds instead of being rediscovered.
 ## Sources
 
 - [[Karpathy LLM Wiki (source)]] — the founding gist, fetched 2026-07-09.
+- [[Claude Code Best Practices (source)]] — fed the context-discipline and
+  phase-discipline claims echoed in this page's Related notes (2026-07-09
+  ingest, "updated LLM Wiki Pattern").
+- [[Building Effective Agents (source)]] — fed the workflow-not-agent framing
+  of this vault (2026-07-09 ingest, "updated LLM Wiki Pattern").

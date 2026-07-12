@@ -6,7 +6,7 @@ source_url: https://code.claude.com/docs/en/best-practices
 source_type: docs
 source_date: 2026-07-09
 ingested: 2026-07-09
-updated: 2026-07-09
+updated: 2026-07-11
 status: current
 ---
 
@@ -37,6 +37,9 @@ solves the right problem before spending effort.
 - [[Context Management in Claude Code]] — phase discipline is also context
   discipline: exploration output feeds a plan instead of polluting a long
   session.
+- [[Agent vs Workflow for Client Automation]] — the phase harness is what
+  keeps even agentic client work convergent; see that comparison for when to
+  escalate autonomy.
 
 ## Sources
 
