@@ -9,7 +9,6 @@ points at. Updated on every ingest — a page not listed here does not exist.
 - [[LLM Wiki Pattern]] — Karpathy's pattern: LLM maintains a persistent, compounding wiki instead of RAG re-retrieval · #workflow #context-management · 3 sources · updated 2026-07-11
 - [[Context Management in Claude Code]] — the context window as scarcest resource; pollution, lean CLAUDE.md, /clear discipline · #context-management #claude-code · 1 source · 2026-07-09
 - [[Agents vs Workflows]] — Anthropic's autonomy ladder: predefined workflows vs self-directing agents; pick the least autonomous design that works · #agents #tool-comparison · 1 source · 2026-07-09
-- [[Disposable Verification Tip]] — DISPOSABLE TEST: `!` prompt prefix runs a shell command in-session · #claude-code #meta · 1 source · 2026-07-12 (to be reverted)
 
 ## Tools
 
@@ -28,4 +27,3 @@ points at. Updated on every ingest — a page not listed here does not exist.
 - [[Karpathy LLM Wiki (source)]] — founding gist `llm-wiki.md`, the spec this vault instantiates · gist, 2026-04-04 · ingested 2026-07-09
 - [[Claude Code Best Practices (source)]] — official docs: context, verification, phases, pitfalls · docs, captured 2026-07-09
 - [[Building Effective Agents (source)]] — Anthropic essay: agents vs workflows, simplicity first, tool-interface design · article, 2024-12-19 · ingested 2026-07-09
-- [[Pipeline Verification Note (source)]] — DISPOSABLE TEST snapshot for post-council pipeline verification · conversation, 2026-07-12 (to be reverted)
