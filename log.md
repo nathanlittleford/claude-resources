@@ -31,3 +31,5 @@ starting `## [YYYY-MM-DD] <op> | <title>` so it stays greppable:
 ## [2026-07-12] verify | reverted the DISPOSABLE pipeline-verification ingest — apply confirmed working end to end (stage, diff, apply, per-apply commit, log append); test page/source/index lines removed, log retained append-only
 
 ## [2026-07-12] lint | mechanical pass: 0 finding(s)
+
+## [2026-07-14] schema | Clippings pipeline added: process-clippings command, _ingested_clippings.txt apply manifest, run-clippings.command launcher (git-reviewed tooling change)

@@ -56,6 +56,36 @@ Video/reel links are out of scope: transcript extraction lives in the separate
 `digital-brain` project and will be wired in later rather than reimplemented
 here. Give Claude the transcript text instead.
 
+### ingest from Clippings/ — YouTube clips, one double-click
+
+`Clippings/` is the inbox the Obsidian Web Clipper saves YouTube notes into
+(embed + frontmatter + a "Transcript" heading of timestamped lines). Those
+already contain a transcript, so they skip the extraction question entirely:
+
+```
+tools/wiki process-clippings                        # scan: READY / STAGED / SKIP
+                                                    #   (exit 3 when clips are READY)
+tools/wiki process-clippings --extract "<file>"     # parsed transcript for one clip
+```
+
+Clips without a parseable transcript are **skipped and reported**, never fail
+the batch. For each READY clip, Claude interprets the extracted transcript like
+any pasted text and stages a normal proposal with one addition:
+`_ingested_clippings.txt` at the proposal root lists the clip filename(s). On
+apply — after the `Ingested/` snapshot (original clip content, schema
+frontmatter) is safely written — the original is removed from `Clippings/`:
+content moved into the immutable raw layer, inbox cleared. Apply refuses the
+manifest if a listed clip is missing or the proposal stages nothing into
+`Ingested/`.
+
+**`run-clippings.command`** (vault root) is the no-Terminal path: double-click
+it in Finder. It scans `Clippings/`, hands READY clips to `claude -p` to
+interpret and stage (with tool permissions limited to reading, staging writes
+under `.staging/`, and the scan/diff/status subcommands — `apply` and `discard`
+are not in its allowlist), prints the dry-run diff and vault status, and waits
+for a keypress so you can read the output. It never applies anything; you
+review and run `tools/wiki apply <slug> --yes` yourself.
+
 ### query — ask a question
 
 Claude reads `Index.md` first, drills into only the pages it points at, and
@@ -96,8 +126,10 @@ Be precise about what is mechanical and what is discipline:
   log can't be spoofed through the side door.
 - Staged writes are confined to `Pages/`, `Ingested/`, `Index.md`, `CLAUDE.md`,
   `README.md`. Path traversal, reserved filenames, and writes to `tools/`,
-  `Reports/`, `.obsidian/` or anywhere else are rejected before anything is
-  copied. Overwriting an existing `Ingested/` snapshot is refused (layer-1
+  `Reports/`, `Clippings/`, `.obsidian/` or anywhere else are rejected before
+  anything is copied. The only thing apply ever does to `Clippings/` is remove
+  a clip its proposal has snapshotted into `Ingested/` (via
+  `_ingested_clippings.txt`, validated first). Overwriting an existing `Ingested/` snapshot is refused (layer-1
   immutability; a byte-identical restage passes so an interrupted apply can
   be re-run). Nothing in the workflow ever needs to edit a source: the
   source→page direction of cross-linking is derived, not stored. `diff`

@@ -15,6 +15,11 @@ Commands:
   lint [--write]            mechanical health checks; --write saves Reports/lint-<date>.md
   log [n]                   show the last n log events (default 5)
   note <op> "<text>"        append one event line to log.md (e.g. note query "...")
+  process-clippings         scan Clippings/ for web-clipper YouTube notes: report
+                            which are READY to ingest / already staged / skipped
+                            (exit 3 if any READY, else 0)
+  process-clippings --extract <file>
+                            print one clip's parsed transcript (for the interpret step)
 """
 
 import difflib
@@ -27,7 +32,12 @@ from pathlib import Path
 
 VAULT = Path(__file__).resolve().parent.parent
 STAGING = VAULT / ".staging"
+CLIPPINGS = VAULT / "Clippings"  # web-clipper inbox; pre-ingest, not part of the wiki
 LOG_ENTRY_FILE = "_log_entry.md"  # special staged file: line(s) to APPEND to log.md
+# special staged file: bare filenames in Clippings/ whose content this proposal
+# snapshots into Ingested/; apply REMOVES them from Clippings/ after writing
+INGEST_CLIPPINGS_FILE = "_ingested_clippings.txt"
+TS_LINE_RE = re.compile(r"^\*\*(\d+:\d{2}(?::\d{2})?)\*\*\s*[·:—-]?\s*(.+)$")
 LOG_LINE_RE = re.compile(r"^## \[(\d{4}-\d{2}-\d{2})\] ([\w-]+) \| .+$")
 NOTE_RESERVED_OPS = {"ingest", "apply", "discard", "lint"}  # only the tool itself logs these
 
@@ -63,18 +73,25 @@ def frontmatter(path):
         if re.match(r"^\s*-\s+", line) and key:
             fm.setdefault(key, [])
             if isinstance(fm[key], list):
-                fm[key].append(line.split("-", 1)[1].strip())
+                fm[key].append(unquote(line.split("-", 1)[1].strip()))
             continue
         kv = re.match(r"^(\w[\w-]*):\s*(.*)$", line)
         if kv:
             key, val = kv.group(1), kv.group(2).strip()
             if val.startswith("[") and val.endswith("]"):
-                fm[key] = [v.strip() for v in val[1:-1].split(",") if v.strip()]
+                fm[key] = [unquote(v.strip()) for v in val[1:-1].split(",") if v.strip()]
             elif val == "":
                 fm[key] = []  # list follows on next lines
             else:
-                fm[key] = val
+                fm[key] = unquote(val)
     return fm
+
+
+def unquote(val):
+    """Strip one layer of matching YAML quotes."""
+    if len(val) >= 2 and val[0] == val[-1] and val[0] in "\"'":
+        return val[1:-1]
+    return val
 
 
 def wiki_pages():
@@ -99,17 +116,45 @@ def proposal_files(prop):
     """Staged files as (staged_path, vault_relative_path), excluding the log entry."""
     out = []
     for f in sorted(prop.rglob("*")):
-        if f.is_file() and not (f.name == LOG_ENTRY_FILE and f.parent == prop):
+        if f.is_file() and not (f.name in (LOG_ENTRY_FILE, INGEST_CLIPPINGS_FILE)
+                                and f.parent == prop):
             out.append((f, f.relative_to(prop)))
     return out
+
+
+def manifest_clips(prop):
+    """Clip filenames a proposal claims from Clippings/ (empty if no manifest)."""
+    f = prop / INGEST_CLIPPINGS_FILE
+    if not f.exists():
+        return []
+    return [l.strip() for l in f.read_text(encoding="utf-8").splitlines() if l.strip()]
+
+
+def validate_manifest(prop, rels):
+    """Return an error message if the clippings manifest is unusable, else None."""
+    names = manifest_clips(prop)
+    if (prop / INGEST_CLIPPINGS_FILE).exists() and not names:
+        return f"{INGEST_CLIPPINGS_FILE} is empty — remove it or list clip filenames"
+    for name in names:
+        if "/" in name or "\\" in name or ".." in name:
+            return f"clip name must be a bare filename inside Clippings/: {name!r}"
+        if not (CLIPPINGS / name).is_file():
+            return f"clip not found in Clippings/: {name!r}"
+    if names and not any(rel.parts[0] == "Ingested" for rel in rels):
+        return (f"{INGEST_CLIPPINGS_FILE} present but nothing staged into Ingested/ — "
+                "snapshot the clip's content before removing the original")
+    return None
 
 
 def validate_target(rel, staged=None):
     """Return an error message if rel is outside the writable surface, else None."""
     if ".." in rel.parts or rel.is_absolute():
         return f"staged path escapes the vault: {rel}"
-    if rel.name == LOG_ENTRY_FILE:
-        return f"{LOG_ENTRY_FILE} is reserved for the proposal root: {rel}"
+    if rel.name in (LOG_ENTRY_FILE, INGEST_CLIPPINGS_FILE):
+        return f"{rel.name} is reserved for the proposal root: {rel}"
+    if rel.parts[0] == "Clippings":
+        return ("Clippings/ is the pre-ingest inbox — proposals snapshot clips into "
+                f"Ingested/ and list originals in {INGEST_CLIPPINGS_FILE}: {rel}")
     if str(rel) == "log.md":
         return f"log.md is append-only — stage log lines in {LOG_ENTRY_FILE} instead"
     top = rel.parts[0]
@@ -177,7 +222,14 @@ def warn_dirty(rels):
 
 def git_commit(rels, msg):
     """Best-effort per-apply commit so every apply is revertible."""
-    paths = [str(x) for x in rels] + ["log.md"]
+    def addable(p):
+        # a removed path can only be staged if git ever tracked it — an
+        # untracked clip that was just unlinked would make `git add` fail
+        if (VAULT / p).exists():
+            return True
+        r = git("ls-files", "--error-unmatch", "--", str(p))
+        return r is not None and r.returncode == 0
+    paths = [str(x) for x in rels if addable(x)] + ["log.md"]
     r = git("add", "--", *paths)
     if r is None:
         return  # not a git repo / git unavailable — nothing to do
@@ -212,11 +264,65 @@ def render_diff(prop):
         body = "".join(difflib.unified_diff(old, new, n=3, lineterm="\n"))
         body = "\n".join(body.splitlines()[2:])  # drop difflib's own ---/+++ lines
         chunks.append(header + body + "\n")
+    err = validate_manifest(prop, [rel for _, rel in files])
+    if err:
+        chunks.append(f"!! apply will refuse this proposal: {err}\n")
+    else:
+        for name in manifest_clips(prop):
+            chunks.append(f"--- Clippings/{name} (removed on apply — "
+                          "content preserved in the Ingested/ snapshot above)\n")
     entry = prop / LOG_ENTRY_FILE
     if entry.exists():
         chunks.append("--- log.md (append)\n" +
                       "".join(f"+{l}\n" for l in entry.read_text(encoding="utf-8").splitlines()))
     return "\n".join(chunks), len(files)
+
+
+def parse_clipping(path):
+    """Parse a web-clipper YouTube note. Returns (info, error) — one of them None.
+
+    Expected shape (Obsidian Web Clipper): YAML frontmatter with `title`,
+    `source` (the video URL), `published`; a video embed we ignore; a
+    "Transcript" heading followed by `**M:SS** · text` lines, optionally
+    broken up by chapter sub-headings.
+    """
+    try:
+        text = path.read_text(encoding="utf-8")
+    except (UnicodeDecodeError, OSError) as e:
+        return None, f"unreadable: {e.__class__.__name__}"
+    fm = frontmatter(path)
+    m = re.search(r"^#{1,6}\s+Transcript\s*$", text, re.MULTILINE | re.IGNORECASE)
+    if not m:
+        return None, 'no "Transcript" heading'
+    lines, chapters = [], []
+    for raw in text[m.end():].splitlines():
+        raw = raw.strip()
+        h = re.match(r"^#{1,6}\s+(.+)$", raw)
+        if h:
+            chapters.append(h.group(1).strip())
+            lines.append(("", h.group(1).strip()))
+            continue
+        t = TS_LINE_RE.match(raw)
+        if t:
+            lines.append((t.group(1), t.group(2).strip()))
+    n = sum(1 for ts, _ in lines if ts)
+    if n == 0:
+        return None, '"Transcript" heading found but no **M:SS** timestamped lines under it'
+    author = fm.get("author", "")
+    if isinstance(author, list):
+        author = ", ".join(author)
+    return {
+        "title": fm.get("title") or path.stem,
+        "url": fm.get("source", ""),
+        "published": fm.get("published", ""),
+        "author": author.replace("[[", "").replace("]]", "").strip('"'),
+        "lines": lines, "chapters": chapters, "n_lines": n,
+    }, None
+
+
+def clip_slug(name):
+    s = re.sub(r"[^a-z0-9]+", "-", Path(name).stem.lower()).strip("-")
+    return s[:48].rstrip("-") or "clip"
 
 
 # ---------------------------------------------------------------- commands
@@ -234,6 +340,9 @@ def cmd_status(_args):
     print(f"  wiki pages : {len(pages)} ({kinds})")
     print(f"  raw sources: {len(sources)}")
     print(f"  lint report: {reports[-1].name if reports else 'none yet — run: tools/wiki lint'}")
+    clips = sorted(CLIPPINGS.glob("*.md")) if CLIPPINGS.is_dir() else []
+    if clips:
+        print(f"  clippings  : {len(clips)} awaiting processing → tools/wiki process-clippings")
     print("\n  recent events (log.md):")
     for line in tail_log(3):
         print(f"    {line}")
@@ -245,6 +354,9 @@ def cmd_status(_args):
             issues = [m for m in (validate_target(rel, staged) for staged, rel in files) if m]
             if not (prop / LOG_ENTRY_FILE).exists():
                 issues.append(f"missing {LOG_ENTRY_FILE}")
+            mf = validate_manifest(prop, [rel for _, rel in files])
+            if mf:
+                issues.append(mf)
             n = len(files)
             flag = "" if not issues else "  !! " + "; ".join(issues)
             print(f"    {prop.name}  ({n} file{'s' if n != 1 else ''}){flag}")
@@ -288,6 +400,10 @@ def cmd_apply(args):
     rels = [rel for _, rel in files]
     for staged, rel in files:
         check_target(rel, staged)  # validate everything before touching anything
+    err = validate_manifest(prop, rels)
+    if err:
+        die(err)
+    clip_names = manifest_clips(prop)
     if any(str(rel) == "CLAUDE.md" for rel in rels) and "--schema" not in args:
         die("this proposal edits CLAUDE.md — the schema that governs the gate itself.\n"
             f"       Confirm deliberately:  tools/wiki apply {slug} --yes --schema")
@@ -299,9 +415,15 @@ def cmd_apply(args):
         print(f"  wrote {rel}")
     append_log(entry_text)
     print("  appended log.md")
+    removed = []
+    for name in clip_names:
+        (CLIPPINGS / name).unlink()
+        removed.append(Path("Clippings") / name)
+        print(f"  removed Clippings/{name} (content snapshotted in Ingested/)")
     shutil.rmtree(prop)
-    git_commit(rels, f"wiki apply {slug}")
-    print(f"applied {slug!r}: {len(files)} file(s) written, proposal cleared.")
+    git_commit(rels + removed, f"wiki apply {slug}")
+    print(f"applied {slug!r}: {len(files)} file(s) written, "
+          f"{len(removed)} clip(s) ingested, proposal cleared.")
 
 
 def cmd_discard(args):
@@ -349,6 +471,71 @@ def cmd_note(args):
         die("note text is empty")
     append_log(line)
     print(f"logged: {line}")
+
+
+def cmd_process_clippings(args):
+    if args and args[0] == "--extract":
+        if len(args) < 2:
+            die('usage: wiki process-clippings --extract "<clip filename>"')
+        name = " ".join(args[1:])
+        if "/" in name or "\\" in name or ".." in name:
+            die("clip name must be a bare filename inside Clippings/")
+        path = CLIPPINGS / name
+        if not path.is_file() and not name.endswith(".md"):
+            path = CLIPPINGS / (name + ".md")
+        if not path.is_file():
+            die(f"no such clip in Clippings/: {name!r}")
+        info, err = parse_clipping(path)
+        if err:
+            die(f"{path.name}: {err}")
+        print(f"title    : {info['title']}")
+        print(f"url      : {info['url']}")
+        print(f"author   : {info['author'] or '(unknown)'}")
+        print(f"published: {info['published'] or '(unknown)'}")
+        print(f"file     : Clippings/{path.name}")
+        print("\n--- transcript ---")
+        for ts, line in info["lines"]:
+            print(f"\n# {line}" if not ts else f"[{ts}] {line}")
+        return
+
+    clips = sorted(CLIPPINGS.glob("*.md")) if CLIPPINGS.is_dir() else []
+    if not clips:
+        print("Clippings/ is empty — nothing to process.")
+        print("(Clip a YouTube video with Obsidian Web Clipper and it lands there.)")
+        sys.exit(0)
+    staged_in = {}  # clip filename -> proposal slug that already claims it
+    for prop in proposals():
+        for c in manifest_clips(prop):
+            staged_in[c] = prop.name
+    ready, skipped = [], []
+    print(f"Clippings/ — {len(clips)} clip(s) found\n")
+    for f in clips:
+        info, err = parse_clipping(f)
+        if f.name in staged_in:
+            print(f"  STAGED  {f.name}")
+            print(f"          already claimed by proposal {staged_in[f.name]!r} — "
+                  f"review it: tools/wiki diff {staged_in[f.name]}")
+        elif err:
+            skipped.append(f.name)
+            print(f"  SKIP    {f.name}")
+            print(f"          {err} — fix the clip or ingest it as pasted text instead")
+        else:
+            ready.append(f)
+            print(f"  READY   {f.name}")
+            print(f"          \"{info['title']}\" — {info['n_lines']} transcript lines"
+                  f"{' · ' + info['url'] if info['url'] else ''}")
+    if ready:
+        print("\nNext (the ingest workflow in CLAUDE.md, clip edition):")
+        print("  for each READY clip, in a Claude Code session:")
+        print('    1. tools/wiki process-clippings --extract "<filename>"   # read it')
+        print("    2. interpret: thesis, key claims, actionable takeaways")
+        print(f"    3. stage .staging/<slug>/ (suggested: {clip_slug(ready[0].name)!r}):")
+        print("       Ingested/ snapshot + Pages/ + Index.md + _log_entry.md")
+        print(f"       + {INGEST_CLIPPINGS_FILE} listing the clip filename")
+        print("    4. tools/wiki diff <slug>   # human reviews; apply is manual, always")
+    if skipped:
+        print(f"\n{len(skipped)} clip(s) skipped — see reasons above; the batch continues without them.")
+    sys.exit(3 if ready else 0)
 
 
 def cmd_lint(args):
@@ -456,7 +643,7 @@ def cmd_lint(args):
 def main():
     cmds = {"status": cmd_status, "diff": cmd_diff, "apply": cmd_apply,
             "discard": cmd_discard, "lint": cmd_lint, "log": cmd_log,
-            "note": cmd_note}
+            "note": cmd_note, "process-clippings": cmd_process_clippings}
     if len(sys.argv) < 2 or sys.argv[1] not in cmds:
         print(__doc__.strip())
         sys.exit(0 if len(sys.argv) < 2 else 1)

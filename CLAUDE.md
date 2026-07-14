@@ -33,12 +33,16 @@ Claude Resources/
 ├── README.md        # system documentation
 ├── Index.md         # content catalog — read FIRST on every query
 ├── log.md           # append-only chronological event log
+├── Clippings/       # web-clipper inbox: YouTube clips awaiting ingest —
+│                    #   pre-wiki, transient; see process-clippings below
 ├── Ingested/        # immutable raw source snapshots
 │   └── assets/      # downloaded images (Obsidian attachment folder)
 ├── Pages/           # the wiki itself
 ├── Reports/         # lint & review reports — written directly by lint/review,
 │                    #   never via apply (not part of the staged surface)
 ├── tools/wiki       # CLI: status / diff / apply / discard / lint / log / note
+│                    #   / process-clippings
+├── run-clippings.command  # double-click launcher for the clippings flow
 └── .staging/        # dry-run proposals live here until applied or discarded
 ```
 
@@ -58,6 +62,12 @@ Concretely:
 - `Reports/` is the one direct-write surface: `lint --write` and review/council
   reports land there without staging. Nothing in `Reports/` is ever load-bearing
   for the wiki itself.
+- `Clippings/` is the pre-ingest inbox, owned by the Obsidian Web Clipper and
+  the human. Wiki operations never write or edit files there; proposals may not
+  target it. The one sanctioned interaction: `apply` **removes** a clip listed
+  in a proposal's `_ingested_clippings.txt` after its content has been
+  snapshotted into `Ingested/` — the "move into the raw layer" that completes
+  a clip's ingest.
 - Everything else in the vault (`tools/`, `.obsidian/`, `.staging/` internals)
   is off-limits to wiki operations; the human owns it. Changes to `tools/wiki`
   itself — including any bundle that carries them alongside wiki-surface files
@@ -142,7 +152,36 @@ Input: a pasted transcript, a pasted article/summary, or a path to a plain-text 
 video/audio extraction here — that lives in the separate `digital-brain` project
 (yt-dlp/Whisper) and duplicating it would fork two implementations. Say that
 extraction is deferred to a future digital-brain integration and ask for a
-transcript or text instead.
+transcript or text instead. (Clips saved by the Obsidian Web Clipper already
+contain a transcript — those go through `process-clippings` below, which is
+parsing, not extraction.)
+
+### ingest from Clippings/ (process-clippings)
+
+YouTube clips saved by the Obsidian Web Clipper land in `Clippings/` with an
+embed, frontmatter (`title`, `source` URL, `published`), and a "Transcript"
+heading of timestamped lines. To ingest them:
+
+1. Run `tools/wiki process-clippings`. It reports each clip as READY (parseable
+   transcript), STAGED (a proposal already claims it), or SKIP (no parseable
+   transcript — the batch continues without it; fix the clip or paste its text
+   through the normal ingest instead). Exit code 3 means at least one clip is
+   READY.
+2. For each READY clip: read it with
+   `tools/wiki process-clippings --extract "<filename>"` and interpret it
+   exactly like a pasted transcript — thesis, key claims, actionable takeaways.
+3. Stage the ordinary ingest proposal, plus two clip-specific parts:
+   - the `Ingested/` snapshot preserves the **original clip content** (embed
+     line and transcript verbatim) under normalized schema frontmatter — the
+     clipper's `tags: [clippings]` is replaced by whitelist tags, `source:`
+     becomes `source_url:`, `published:` becomes `source_date:`;
+   - `_ingested_clippings.txt` at the proposal root lists the clip filename(s),
+     bare names only. On apply, after the snapshot is written, the original is
+     removed from `Clippings/` — content moved, nothing lost. Apply refuses the
+     manifest if a listed clip is missing or nothing is staged into `Ingested/`.
+4. Same gate as everything else: `diff`, human review, manual `apply --yes`.
+   **Never auto-apply**, including when launched from `run-clippings.command` —
+   the launcher only scans, stages, and diffs.
 
 ### query
 
