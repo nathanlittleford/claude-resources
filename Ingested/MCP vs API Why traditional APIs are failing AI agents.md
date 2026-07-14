@@ -1,14 +1,22 @@
 ---
+type: source
 title: "MCP vs API: Why traditional APIs are failing AI agents"
-source: "https://www.youtube.com/watch?v=185XGEMefgc"
-author:
-  - "[[Google Cloud Tech]]"
-published: 2026-07-01
-created: 2026-07-14
-description: "MCPs explained → https://goo.gle/4wjeLkaGoogle MCP repo → https://goo.gle/4aeGUA5   Model Context Protocol (MCP) → https://goo.gle/4uQk3D8 MCP vs API: What's..."
-tags:
-  - "clippings"
+tags: [integration, agents]
+author: Google Cloud Tech
+source_url: https://www.youtube.com/watch?v=185XGEMefgc
+source_type: youtube
+source_date: 2026-07-01
+ingested: 2026-07-14
+updated: 2026-07-14
+status: current
 ---
+
+# MCP vs API (source snapshot)
+
+Original YouTube clip saved by Obsidian Web Clipper on 2026-07-14 and ingested
+via `process-clippings` the same day; body below is the clip verbatim (embed +
+full timestamped transcript).
+
 ![](https://www.youtube.com/watch?v=185XGEMefgc)
 
 ## Transcript

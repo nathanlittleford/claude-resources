@@ -33,3 +33,5 @@ starting `## [YYYY-MM-DD] <op> | <title>` so it stays greppable:
 ## [2026-07-12] lint | mechanical pass: 0 finding(s)
 
 ## [2026-07-14] schema | Clippings pipeline added: process-clippings command, _ingested_clippings.txt apply manifest, run-clippings.command launcher (git-reviewed tooling change)
+
+## [2026-07-14] ingest | MCP vs API (Google Cloud Tech, YouTube via Clippings/; +1 source, +1 comparison page, updated Agents vs Workflows)
